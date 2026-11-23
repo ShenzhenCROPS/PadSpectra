@@ -169,11 +169,10 @@ selected by `PADSPECTRA_DATA_DIR`:
 | `processing_manifest.json` | Frozen preprocessing profile and retained-property invariant |
 | `target_schema.json` | Canonical property and unit definitions |
 
-The complete datasets and trained checkpoints are intentionally not stored in
-Git, and no pretrained checkpoint is currently published. The trained weights
-are planned for release after acceptance of the associated paper.
-`Data/examples/` contains a small de-identified Gemini sample for input
-inspection and demos.
+The compiled multi-source training dataset and trained checkpoints are stored
+separately. Pretrained weights are planned for release after acceptance of the
+associated paper. `Data/Gemini/` contains all source Gemini spectra in a
+de-identified workbook, and `Data/examples/` contains a small sample.
 
 ## Known limitations
 

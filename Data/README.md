@@ -1,7 +1,17 @@
 # Data
 
-This directory contains a small, de-identified Gemini example and documents
-the external files required for full PadSpectra training.
+This directory contains the complete de-identified Gemini spectra export, a
+small example, and the layout of the external PadSpectra training dataset.
+
+## Complete Gemini spectra
+
+[`Gemini/`](Gemini/) includes all 772 rows from the Gemini source workbook,
+split into reflectance and transmittance workbooks. Both retain all 2,151
+wavelengths from 350 to 2500 nm. There are 771 populated spectra and one blank
+spectrum row. Original spectral values and source order within each spectral
+type are preserved. The accompanying
+[`Gemini/README.md`](Gemini/README.md) records the species counts, source
+checksum, retained fields, and source measurement details.
 
 ## Included Gemini example
 
@@ -24,7 +34,7 @@ to be traced to the maintainers' `GEMINIall.xlsx` source file.
 The repository's Apache License 2.0 covers source code. Data reuse remains
 subject to the terms of the original Gemini dataset.
 
-## Full dataset layout
+## Compiled training dataset layout
 
 PadSpectra does not redistribute the compiled training dataset. Supply the
 following files in this directory, or set `PADSPECTRA_DATA_DIR` to an equivalent

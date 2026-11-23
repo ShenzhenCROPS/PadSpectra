@@ -13,6 +13,11 @@ __pycache__/
 !/Data/README.md
 !/Data/examples/
 !/Data/examples/gemini_leaf_spectra_sample.xlsx
+!/Data/Gemini/
+/Data/Gemini/*
+!/Data/Gemini/README.md
+!/Data/Gemini/gemini_leaf_reflectance.xlsx
+!/Data/Gemini/gemini_leaf_transmittance.xlsx
 /runs/
 /weights/*
 !/weights/README.md

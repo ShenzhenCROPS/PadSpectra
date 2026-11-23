@@ -20,12 +20,12 @@ for 10,000 epochs with the uniform masking policy in
 - `tests/`: model and training unit tests
 - `docs/`: architecture and training details
 
-A small de-identified Gemini spectra example is provided under `Data/examples/`.
-The complete datasets, trained weights, generated predictions, and intermediate
-files are not stored in Git. No pretrained checkpoint is currently published;
-the trained weights are planned for release after acceptance of the associated
-paper. Expected data and checkpoint layouts are documented in `Data/README.md`
-and `weights/README.md`.
+The complete Gemini leaf spectra export is provided under `Data/Gemini/`, with
+a small example under `Data/examples/`. The compiled multi-source training
+dataset, trained weights, generated predictions, and intermediate files are
+stored separately. The trained weights are planned for release after acceptance
+of the associated paper. Expected data and checkpoint layouts are documented
+in `Data/README.md` and `weights/README.md`.
 
 ## Installation
 
