@@ -7,12 +7,23 @@ import numpy as np
 import torch.optim as optim
 import torch.nn.init as init
 import padspecmodels_new as psm
+import property_gate
+import leaf_energy
+from trainpadspecmodel_uniform_mask import (
+    bandnum,
+    bandwidth,
+    minimum_observed_bands,
+    maximum_missing_bands,
+    build_uniform_mask_batch as build_augmented_batch,
+    usable_spectrum_mask as usable_spectrum_mask,
+)
 from torch.utils.data import DataLoader, Dataset, Subset
 from torch.optim.lr_scheduler import LambdaLR
 import math
 import copy
 import hashlib
 import os
+import sys
 import re
 from collections import Counter
 from pathlib import Path
@@ -25,6 +36,7 @@ TRAINING_VARIANT_ENV = "PADSPECTRA_TRAINING_VARIANT"
 RUN_NAME_ENV = "PADSPECTRA_RUN_NAME"
 RUNS_DIR_ENV = "PADSPECTRA_RUNS_DIR"
 CONTEXT_ENCODING_ENV = "PADSPECTRA_CONTEXT_ENCODING"
+TRAINING_SEED_ENV = "PADSPECTRA_TRAINING_SEED"
 ATOMIC_CONTEXT_ENCODING = "atomic_v1"
 WORD_SPLIT_CONTEXT_ENCODING = "word_split_v2"
 CONTEXT_ENCODING_NAMES = (
@@ -41,12 +53,16 @@ if CONTEXT_ENCODING not in CONTEXT_ENCODING_NAMES:
         f"{', '.join(CONTEXT_ENCODING_NAMES)}"
     )
 TRAINING_VARIANTS = {
-    "flexible_pure_dense_ffn": {
+    variant: {
         "conditioning_mode": "flexible_selected_properties",
-        "property_constraint": False,
+        "property_constraint": constrained,
         "spectrometer_dropout": True,
         "measurement_mode_dropout": True,
-    },
+    }
+    for variant, constrained in (
+        ("flexible_pure_dense_ffn", False),
+        ("flexible_predictor_dense_ffn", True),
+    )
 }
 TRAINING_VARIANT_NAMES = tuple(TRAINING_VARIANTS)
 TRAINING_VARIANT = os.environ.get(
@@ -59,7 +75,9 @@ if TRAINING_VARIANT not in TRAINING_VARIANTS:
         f"{', '.join(TRAINING_VARIANT_NAMES)}"
     )
 TRAINING_VARIANT_CONFIG = TRAINING_VARIANTS[TRAINING_VARIANT]
-TRAINING_RUN_NAME = os.environ.get(RUN_NAME_ENV, TRAINING_VARIANT)
+TRAINING_RUN_NAME = os.environ.get(
+    RUN_NAME_ENV, f"{TRAINING_VARIANT}_seed{os.environ.get(TRAINING_SEED_ENV, '20260804')}"
+)
 if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", TRAINING_RUN_NAME) is None:
     raise ValueError(
         f"Invalid {RUN_NAME_ENV}={TRAINING_RUN_NAME!r}; use a single safe "
@@ -74,6 +92,9 @@ METADATA_PATH = DATA_DIR / "metadata.json"
 SPLIT_INDEX_PATH = DATA_DIR / "split_indices.json"
 PROCESSING_MANIFEST_PATH = DATA_DIR / "processing_manifest.json"
 TARGET_SCHEMA_PATH = DATA_DIR / "target_schema.json"
+# Compatibility aliases for evaluation modules that import the trainer.
+REPORT_PATH = SPLIT_INDEX_PATH
+SPLIT_MANIFEST_PATH = SPLIT_INDEX_PATH
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 amp_enabled = device.type == "cuda"
@@ -84,10 +105,6 @@ if amp_enabled:
 if hasattr(torch, "set_float32_matmul_precision"):
     torch.set_float32_matmul_precision("high")
 
-bandnum = 43
-bandwidth = 50
-minimum_observed_bands = 8
-maximum_missing_bands = bandnum - minimum_observed_bands
 max_context_entries = 10
 CONTEXT_TOKEN_COUNTS = {
     ATOMIC_CONTEXT_ENCODING: 2,
@@ -96,7 +113,9 @@ CONTEXT_TOKEN_COUNTS = {
 max_context_tokens = CONTEXT_TOKEN_COUNTS[CONTEXT_ENCODING]
 
 hidden_dim = 180
-property_start_epoch = 1000
+property_start_epoch = 5000
+property_joint_epoch = 6000
+property_prune_epoch = 6500
 property_loss_weight = 0.0005
 property_input_spectra = "snv_raw_padspectra_output"
 property_predictor_type = "dataset_property_linear"
@@ -115,10 +134,10 @@ learningRate = 0.0003
 TRAINING_END_EPOCH_ENV = "PADSPECTRA_NUM_EPOCHS"
 LR_PLATEAU_END_EPOCH_ENV = "PADSPECTRA_LR_PLATEAU_END_EPOCH"
 INITIAL_SCHEDULE_END_EPOCH_ENV = "PADSPECTRA_INITIAL_SCHEDULE_END_EPOCH"
-num_epochs = int(os.environ.get(TRAINING_END_EPOCH_ENV, "25000"))
-lr_plateau_end_epoch = int(os.environ.get(LR_PLATEAU_END_EPOCH_ENV, "-1"))
+num_epochs = int(os.environ.get(TRAINING_END_EPOCH_ENV, "10000"))
+lr_plateau_end_epoch = int(os.environ.get(LR_PLATEAU_END_EPOCH_ENV, "2000"))
 initial_schedule_end_epoch = int(
-    os.environ.get(INITIAL_SCHEDULE_END_EPOCH_ENV, "15000")
+    os.environ.get(INITIAL_SCHEDULE_END_EPOCH_ENV, "9000")
 )
 if num_epochs < 1:
     raise ValueError(f"{TRAINING_END_EPOCH_ENV} must be positive")
@@ -141,8 +160,8 @@ validation_interval = 10
 validation_mask_seed = 314159
 validation_mask_epoch = 1000
 validation_conditioning_policy = "all_available_context"
-best_validation_metric = "masked_reconstruction_mae_v2"
-secondary_validation_metric = "masked_reconstruction_mae_plus_property_v2"
+best_validation_metric = "withheld_wavelength_mae_v3"
+secondary_validation_metric = "withheld_wavelength_mae_plus_property_v3"
 checkpoint_interval = 100
 ema_checkpoint_interval = 1000
 metrics_flush_interval = validation_interval
@@ -241,13 +260,22 @@ TRAINING_FEED_FORWARD_TYPE = psm.FEED_FORWARD_DENSE
 PERIODIC_EMA_SNAPSHOTS_ENABLED = True
 # Keep initialization, data order, and stochastic masking aligned across the
 # independent conditioning variants so their validation results are directly
-# comparable. The models still train independently and write separate state.
-TRAINING_SEED = 20260804
+# comparable. Seed-replication runs override this value through the environment
+# while retaining 20260804 as the publication default.
+try:
+    TRAINING_SEED = int(os.environ.get(TRAINING_SEED_ENV, "20260804"))
+except ValueError as error:
+    raise ValueError(f"{TRAINING_SEED_ENV} must be an integer") from error
+if not 0 <= TRAINING_SEED <= np.iinfo(np.uint32).max - 105:
+    raise ValueError(
+        f"{TRAINING_SEED_ENV} must be between 0 and "
+        f"{np.iinfo(np.uint32).max - 105}, inclusive"
+    )
 CONTEXT_FIELD_TOKENS = {
     "sample_type": "field:sample_type",
     "spectral_type": "field:spectral_type",
     "spectrometer": "field:spectrometer",
-    "measurement_mode": "field:measurement_mode",
+    "measurement_mode": "field:measurement_geometry",
     "ph_in_water": "field:ph_in_water",
     "ph_in_cacl2": "field:ph_in_cacl2",
     "ph_generic": "field:ph_generic",
@@ -259,7 +287,7 @@ WORD_SPLIT_CONTEXT_LABELS = {
     "sample_type": ("sample",),
     "spectral_type": ("spectral", "type"),
     "spectrometer": ("spectrometer",),
-    "measurement_mode": ("measurement", "mode"),
+    "measurement_mode": ("measurement", "geometry"),
     "ph_in_water": ("ph",),
     "ph_in_cacl2": ("ph",),
     "ph_generic": ("ph",),
@@ -391,7 +419,9 @@ def _selected_condition_values(metadata_row):
     sample = _single_metadata_value(metadata_row, "Sample")
     spectral_type = _single_metadata_value(metadata_row, "Spectral type")
     spectrometer = _single_metadata_value(metadata_row, "Spectrometer")
-    measurement_mode = _single_metadata_value(metadata_row, "Measurement mode")
+    # The new release describes the receiving geometry, not the old accessory.
+    # Reuse the same optional slot and its original dropout schedule.
+    measurement_mode = _single_metadata_value(metadata_row, "Measurement geometry")
     numerical_values = {
         "ph_in_water": [],
         "ph_in_cacl2": [],
@@ -531,6 +561,7 @@ def build_runtime_conditioning(
 
     metadata = {
         "slot_names": list(CONTEXT_SLOT_NAMES),
+        "measurement_mode_source_field": "Measurement geometry",
         "mode_names": list(CONDITIONING_MODE_NAMES),
         "spectrometer_dropout_probability": SPECTROMETER_DROPOUT_PROBABILITY,
         "flexible_measurement_mode_dropout_probability": (
@@ -975,7 +1006,7 @@ def verify_dataset_property_manifest(
         "minimum_property_variant_count": required_minimum,
         "retained_property_variant_count": len(counts),
         "verification": "single_pretraining_manifest_audit",
-        "predictor_head_selection": "at_least_one_training_label",
+        "predictor_head_selection": "nonconstant_training_labels",
     }
 
 
@@ -1119,6 +1150,7 @@ def load_property_targets(
         filtered_values_by_row.append(filtered)
 
     statistics = {}
+    training_range = {}
     candidate_counts = {}
     for row_index, values in enumerate(filtered_values_by_row):
         for key in values:
@@ -1127,6 +1159,8 @@ def load_property_targets(
             continue
         for key, value in values.items():
             total, squared_total, count = statistics.get(key, (0.0, 0.0, 0))
+            low, high = training_range.get(key, (value, value))
+            training_range[key] = (min(value, low), max(value, high))
             statistics[key] = (
                 total + value,
                 squared_total + value * value,
@@ -1154,6 +1188,7 @@ def load_property_targets(
         key
         for key in candidate_head_keys
         if statistics.get(key, (0.0, 0.0, 0))[2] >= predictor_training_minimum
+        and training_range[key][1] - training_range[key][0] > 1e-8
     ]
     eligible_head_keys = set(head_keys)
     excluded_head_keys = [
@@ -1217,7 +1252,7 @@ def load_property_targets(
     target_names = []
     target_units = {}
     for index, (dataset, name, condition, unit) in enumerate(head_keys):
-        display_name = f"{dataset} | {name}"
+        display_name = f"{dataset} | {name} [{unit or 'unitless'}]"
         if condition:
             display_name += f" | {condition}"
         target_names.append(display_name)
@@ -1238,7 +1273,7 @@ def load_property_targets(
     for dataset, name, condition, unit in excluded_head_keys:
         key = (dataset, name, condition, unit)
         optimization_count = statistics.get(key, (0.0, 0.0, 0))[2]
-        display_name = f"{dataset} | {name}"
+        display_name = f"{dataset} | {name} [{unit or 'unitless'}]"
         if condition:
             display_name += f" | {condition}"
         excluded_target_heads.append(
@@ -1254,7 +1289,7 @@ def load_property_targets(
                 "reason": (
                     "no_optimization_labels"
                     if optimization_count == 0
-                    else "optimization_count_below_explicit_test_minimum"
+                    else "constant_or_insufficient_training_labels"
                 ),
             }
         )
@@ -1262,7 +1297,7 @@ def load_property_targets(
         wet_soil_excluded_counts,
         key=head_sort_key,
     ):
-        display_name = f"{dataset} | {name}"
+        display_name = f"{dataset} | {name} [{unit or 'unitless'}]"
         if condition:
             display_name += f" | {condition}"
         key = (dataset, name, condition, unit)
@@ -1290,7 +1325,7 @@ def load_property_targets(
         "target_std": target_std,
         "train_counts": train_counts,
         "minimum_samples_per_head": predictor_training_minimum,
-        "head_selection_policy": "at_least_one_training_label",
+        "head_selection_policy": "nonconstant_training_labels",
         "dataset_variant_minimum_verified_separately": minimum_property_samples,
         "excluded_target_heads": excluded_target_heads,
         "excluded_target_head_count": len(excluded_target_heads),
@@ -1400,6 +1435,8 @@ class DatasetPropertyLinearPredictor(nn.Module):
         # the delayed predictor objective first activates.
         self.weight = nn.Parameter(torch.zeros(target_count, wavelength_count))
         self.bias = nn.Parameter(torch.zeros(target_count))
+        self.register_buffer("enabled", torch.ones(target_count, dtype=torch.bool))
+        self.register_buffer("pruned", torch.tensor(False))
 
     def forward(self, spectra, target_head_indices):
         selected_weight = F.embedding(target_head_indices, self.weight)
@@ -1418,18 +1455,8 @@ class DatasetPropertyLinearPredictor(nn.Module):
 
 
 def build_property_spectra(predicted_spectra, original_2500):
-    """Use the raw PadSpectra output and append measured/fitted 2500 nm."""
-    predicted = predicted_spectra.reshape(predicted_spectra.shape[0], -1)
-
-    # Per-spectrum least-squares line through 2495--2499 nm, evaluated at 2500 nm.
-    fit_weights = predicted.new_tensor((-0.4, -0.1, 0.2, 0.5, 0.8))
-    fitted_2500 = (predicted[:, -5:] * fit_weights).sum(dim=1).clamp_min(0)
-    predicted_2500 = torch.where(
-        original_2500 > 0,
-        original_2500.to(predicted.dtype),
-        fitted_2500,
-    )
-    return torch.cat((predicted, predicted_2500.unsqueeze(1)), dim=1)
+    """The head sees only the raw reconstructed 350–2499 nm (2150 values)."""
+    return predicted_spectra.flatten(1)
 
 
 def snv_transform(spectra, epsilon=property_snv_epsilon):
@@ -1642,7 +1669,7 @@ class MAELoss(nn.Module):
         target = real_spectra.float()
         prediction = padspectra.float()
         missing_mask = mask_pad.to(torch.bool).expand_as(target)
-        reconstruction_mask = missing_mask & torch.isfinite(target) & (target > 0)
+        reconstruction_mask = missing_mask & torch.isfinite(target) & (target >= 0)
         reconstruction_sum, reconstruction_points = self.masked_sum_and_count(
             torch.abs(target - prediction),
             reconstruction_mask,
@@ -1689,77 +1716,7 @@ class MAELoss(nn.Module):
         return self.components(real_spectra, padspectra, mask_pad)["objective"]
 
 
-num_workers = 4
-
-
-def build_augmented_batch(
-    spectra_batch,
-    epoch,
-    batch_index,
-    generator=None,
-):
-    all0real = (spectra_batch == 0).sum()
-    non_zero_mask = torch.ones(
-        spectra_batch.size(0),
-        dtype=torch.bool,
-        device=spectra_batch.device,
-    )
-    spectra_batch_input = spectra_batch
-
-    for _ in range(16):
-        spectra_batch_input = spectra_batch.clone()
-        large_band_limit = 30 if epoch >= 1000 else 25
-        L = int(
-            torch.randint(
-                1,
-                large_band_limit,
-                (),
-                generator=generator,
-            ).item()
-        )
-        randstop = int(torch.randint(0, 3, (), generator=generator).item())
-
-        if batch_index % 2 == 0:
-            spectra_batch_input[:, :L, :] = 0
-            if randstop == 2:
-                S = int(torch.randint(1, 7, (), generator=generator).item())
-                spectra_batch_input[:, -S:, :] = 0
-        else:
-            spectra_batch_input[:, -L:, :] = 0
-            if randstop == 2:
-                S = int(torch.randint(1, 7, (), generator=generator).item())
-                spectra_batch_input[:, :S, :] = 0
-
-        if batch_index % 7 == 0:
-            mid0preidx = int(
-                torch.randint(
-                    0,
-                    bandnum - 3,
-                    (),
-                    generator=generator,
-                ).item()
-            )
-            mid0bands = int(torch.randint(1, 9, (), generator=generator).item())
-            mid_end = min(bandnum, mid0preidx + mid0bands)
-            spectra_batch_input[:, mid0preidx:mid_end, :] = 0
-
-        zero_mask_input = spectra_batch_input == 0
-        non_zero_mask = usable_spectrum_mask(spectra_batch_input)
-        all0inbatch = zero_mask_input.sum()
-        if non_zero_mask.any() and all0inbatch > all0real:
-            break
-
-    return spectra_batch_input, non_zero_mask
-
-
-def usable_spectrum_mask(spectra):
-    """Return rows with at least eight fully observed 50 nm bands."""
-    if spectra.ndim != 3 or spectra.shape[1:] != (bandnum, bandwidth):
-        raise ValueError(
-            f"Spectra must have shape (batch, {bandnum}, {bandwidth})"
-        )
-    missing_bands = (spectra == 0).any(dim=-1).sum(dim=-1)
-    return missing_bands <= maximum_missing_bands
+num_workers = int(os.environ.get("PADSPECTRA_NUM_WORKERS", "4"))
 
 
 def move_batch_to_device(batch):
@@ -1890,7 +1847,7 @@ def evaluate_validation(
                     property_target_batch,
                     property_mask_batch,
                 ) = move_batch_to_device(batch)
-                spectra_batch_input, non_zero_mask = build_augmented_batch(
+                spectra_batch_input, usable_rows = build_augmented_batch(
                     spectra_batch,
                     validation_mask_epoch,
                     batch_index,
@@ -1911,9 +1868,10 @@ def evaluate_validation(
                 # its numerator/count so validation cannot accidentally report
                 # only the tiny TV regularizer as the spectral metric.
                 spectral_components = criterion.components(
-                    spectra_batch[non_zero_mask],
-                    padspectra[non_zero_mask],
-                    pad_mask[non_zero_mask],
+                    spectra_batch[usable_rows],
+                    padspectra[usable_rows],
+                    # Validation scores withheld wavelengths, not whole partially missing tokens.
+                    spectra_batch_input[usable_rows] < 0,
                 )
                 spectral_objective = spectral_components["objective"]
 
@@ -1928,7 +1886,8 @@ def evaluate_validation(
                             context_metadata["pad_index"],
                         )
                         usable_property_mask = (
-                            property_mask_batch & non_zero_mask.unsqueeze(1)
+                            property_mask_batch & usable_rows.unsqueeze(1)
+                            & property_predictor.enabled[property_head_index_batch]
                         )
                         property_spectra = build_property_spectra(
                             padspectra,
@@ -2088,7 +2047,7 @@ def save_property_predictor(
         "target_units": target_metadata["target_units"],
         "target_mean": target_metadata["target_mean"].tolist(),
         "target_std": target_metadata["target_std"].tolist(),
-        "input_wavelength_count": bandnum * bandwidth + 1,
+        "input_wavelength_count": bandnum * bandwidth,
         "property_start_epoch": property_start_epoch,
         "property_input_spectra": property_input_spectra,
         "property_predictor_type": property_predictor_type,
@@ -2116,11 +2075,7 @@ def save_property_predictor(
         "continuation_final_learning_rate": continuation_final_learning_rate,
         "epoch": epoch,
         "global_step": global_step,
-        "fit_2500_nm": {
-            "source_wavelengths": [2495, 2496, 2497, 2498, 2499],
-            "weights": [-0.4, -0.1, 0.2, 0.5, 0.8],
-            "preserve_measured_2500": True,
-        },
+        "input_wavelength_nm": [350, 2499],
     }
     torch.save(
         checkpoint,
@@ -2152,6 +2107,17 @@ def save_training_checkpoint(
     checkpoint = {
         "format_version": training_checkpoint_format_version,
         "checkpoint_type": checkpoint_type,
+        "leaf_energy": {"weight": leaf_energy.WEIGHT, "pair_count": leaf_energy.EXPECTED_PAIRS,
+                        "uses_dataset_noise_flags": False,
+                        "manifest_sha256": leaf_energy.EXPECTED_SHA, "wavelengths_nm": [350,2499]},
+        "constraint_schedule_epochs": [property_start_epoch, property_joint_epoch, property_prune_epoch],
+        "gate_rule": (
+            "Mean R2 >= 0.5 across five masks on at least 20 training specimens"
+            if PROPERTY_CONSTRAINT_ENABLED else None
+        ),
+        "gate_mask_seeds": (
+            property_gate.mask_seeds(validation_mask_seed) if PROPERTY_CONSTRAINT_ENABLED else []
+        ),
         "training_variant": TRAINING_VARIANT,
         "training_run_name": TRAINING_RUN_NAME,
         "conditioning_mode": TRAINING_CONDITIONING_MODE,
@@ -2261,7 +2227,7 @@ def load_training_checkpoint(
     split_metadata,
     training_generators,
 ):
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     if checkpoint.get("format_version") != training_checkpoint_format_version:
         raise ValueError(
             "Unsupported training checkpoint format: expected "
@@ -2320,7 +2286,7 @@ def load_training_checkpoint(
     if checkpoint.get("training_seed") != TRAINING_SEED:
         raise ValueError("Checkpoint training seed does not match this run")
     if (
-        checkpoint.get("feed_forward_type", psm.FEED_FORWARD_DENSE)
+        checkpoint.get("feed_forward_type")
         != TRAINING_FEED_FORWARD_TYPE
     ):
         raise ValueError("Checkpoint feed-forward architecture does not match")
@@ -2547,7 +2513,7 @@ def main():
             target_metadata,
         ) = load_property_targets(
             metadata_rows,
-            SPLIT_INDEX_PATH,
+            REPORT_PATH,
             row_count,
             train_indices,
         )
@@ -2603,6 +2569,16 @@ def main():
         row_count,
     )
     train_dataset = Subset(full_training_dataset, train_indices)
+    energy_records = leaf_energy.manifest(metadata_rows, train_indices)
+    energy_pairs = leaf_energy.PairedLeafEnergy(sys.modules[__name__], full_training_dataset,
+        energy_records, context_metadata["pad_index"])
+    write_json_atomic(LOSS_DIR / "leaf_energy_training_pairs.json", energy_records)
+    print(f"Energy constraint: {len(energy_records)} verified train-only R/T pairs, weight {leaf_energy.WEIGHT}")
+    if PROPERTY_CONSTRAINT_ENABLED:
+        gate_rows, gate_ids = property_gate.training_cohort(metadata_rows, train_indices, validation_mask_seed)
+        gate_loader = DataLoader(Subset(full_training_dataset, gate_rows), batch_size=batchsize,
+            shuffle=False, num_workers=num_workers, pin_memory=amp_enabled, persistent_workers=False,
+            generator=torch.Generator().manual_seed(validation_mask_seed))
     validation_dataset = Subset(full_training_dataset, validation_indices)
     train_loader = DataLoader(
         train_dataset,
@@ -2643,7 +2619,7 @@ def main():
             if amp_enabled:
                 torch.cuda.manual_seed_all(TRAINING_SEED + 1)
             property_predictor = DatasetPropertyLinearPredictor(
-                wavelength_count=bandnum * bandwidth + 1,
+                wavelength_count=bandnum * bandwidth,
                 target_count=len(target_metadata["target_names"]),
             ).to(device)
 
@@ -2680,7 +2656,7 @@ def main():
         f"{PROPERTY_CONSTRAINT_ENABLED}; spectrometer dropout: "
         f"{SPECTROMETER_DROPOUT_ENABLED} "
         f"(active p={TRAINING_SPECTROMETER_DROPOUT_PROBABILITY:g}); "
-        f"measurement-mode dropout: "
+        f"measurement-geometry dropout: "
         f"{MEASUREMENT_MODE_DROPOUT_ENABLED} "
         f"(active p={TRAINING_MEASUREMENT_MODE_DROPOUT_PROBABILITY:g}); seed: "
         f"{TRAINING_SEED}; feed-forward: {TRAINING_FEED_FORWARD_TYPE}; "
@@ -2774,8 +2750,9 @@ def main():
         )
     if PROPERTY_CONSTRAINT_ENABLED:
         print(
-            f"Starting predictor-constrained training; property loss activates "
-            f"at epoch {property_start_epoch:,}, has weight "
+            f"Predictor heads warm up on detached spectra at epoch {property_start_epoch:,}; "
+            f"joint gradients at {property_joint_epoch:,}; one-time training-only gate before "
+            f"epoch {property_prune_epoch:,}; joint weight "
             f"{property_loss_weight:g}, uses one SNV-linear head per "
             "dataset/property/note/unit definition, and consumes the raw "
             "PadSpectra output. Predictor spectral weights and standardized "
@@ -2800,7 +2777,7 @@ def main():
     best_validation_spectral = float("inf")
     best_validation_combined = float("inf")
     global_step = 0
-    start_epoch = 0
+    start_epoch = 1
     latest_validation_metrics = None
 
     resume_checkpoint_value = os.environ.get(resume_checkpoint_env)
@@ -2874,6 +2851,15 @@ def main():
         }
 
     for epoch in range(start_epoch, num_epochs + 1):
+        if PROPERTY_CONSTRAINT_ENABLED and epoch in (property_joint_epoch, property_prune_epoch):
+            report, keep = property_gate.score(sys.modules[__name__], ema_model, ema_property_predictor,
+                gate_loader, gate_ids, context_slot_by_head, target_metadata, context_metadata["pad_index"])
+            write_json_atomic(LOSS_DIR / f"property_gate_before_epoch_{epoch}.json", report)
+            if epoch == property_prune_epoch:
+                property_gate.apply_gate(keep, property_predictor, ema_property_predictor, optimizer)
+                print(f"Epoch {epoch}: keeping {sum(keep)}/{len(keep)} heads")
+        if PROPERTY_CONSTRAINT_ENABLED and epoch >= property_prune_epoch and not property_predictor.pruned.item():
+            raise RuntimeError("Missing checkpointed property pruning mask")
         aem.train()
         if property_predictor is not None:
             property_predictor.train()
@@ -2891,6 +2877,8 @@ def main():
         epoch_property_loss = torch.zeros_like(epoch_loss)
         property_batches = 0
 
+        energy_pairs.begin_epoch(epoch, len(train_loader))
+        energy_stats = torch.zeros(4, device=device, dtype=torch.float64)
         for batch_index, batch in enumerate(train_loader):
             (
                 prop_batch,
@@ -2901,7 +2889,7 @@ def main():
                 property_mask_batch,
             ) = move_batch_to_device(batch)
 
-            spectra_batch_input, non_zero_mask = build_augmented_batch(
+            spectra_batch_input, usable_rows = build_augmented_batch(
                 spectra_batch,
                 epoch,
                 batch_index,
@@ -2934,13 +2922,23 @@ def main():
             )
 
             optimizer.zero_grad(set_to_none=True)
+            # Backpropagate auxiliary loss separately to avoid keeping both forward graphs in VRAM.
+            aux = energy_pairs.batch_loss(aem, epoch, batch_index)
+            energy_log = epoch_loss.new_zeros(())
+            if aux is not None:
+                aux_loss, counts = aux
+                scaler.scale(leaf_energy.WEIGHT * aux_loss).backward()
+                energy_log = aux_loss.detach()
+                energy_stats[:3] += counts
+                energy_stats[3] += energy_log.double() * counts[0]
+                del aux, aux_loss
             with autocast(device_type=device.type, enabled=amp_enabled):
                 padspectra, pad_mask = aem(spectra_batch_input, prop_batch)
 
             spectral_components = criterion.components(
-                spectra_batch[non_zero_mask],
-                padspectra[non_zero_mask],
-                pad_mask[non_zero_mask],
+                spectra_batch[usable_rows],
+                padspectra[usable_rows],
+                pad_mask[usable_rows],
             )
             spectral_objective = spectral_components["objective"]
 
@@ -2955,13 +2953,16 @@ def main():
                         context_metadata["pad_index"],
                     )
                     usable_property_mask = (
-                        property_mask_batch & non_zero_mask.unsqueeze(1)
+                        property_mask_batch & usable_rows.unsqueeze(1)
+                        & property_predictor.enabled[property_head_index_batch]
                     )
                     property_spectra = build_property_spectra(
                         padspectra,
                         spectrum_2500_batch,
                     )
                     property_spectra = snv_transform(property_spectra)
+                    if epoch < property_joint_epoch:
+                        property_spectra = property_spectra.detach()
                     (
                         property_prediction,
                         valid_property_target,
@@ -2980,15 +2981,17 @@ def main():
                         len(target_metadata["target_names"]),
                     )
 
-            loss = spectral_objective + property_loss_weight * property_loss
+            warming_heads = property_loss_active and epoch < property_joint_epoch
+            loss = spectral_objective + (1.0 if warming_heads else property_loss_weight) * property_loss
 
             scaler.scale(loss).backward()
             if max_grad_norm is not None:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    trainable_parameters,
-                    max_grad_norm,
-                )
+                if warming_heads:
+                    torch.nn.utils.clip_grad_norm_(aem.parameters(), max_grad_norm)
+                    torch.nn.utils.clip_grad_norm_(property_predictor.parameters(), max_grad_norm)
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable_parameters, max_grad_norm)
             scale_before_step = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
@@ -3008,7 +3011,7 @@ def main():
                         )
                 scheduler.step()
 
-            epoch_loss.add_(loss.detach().to(torch.float64))
+            epoch_loss.add_(loss.detach().to(torch.float64) + leaf_energy.WEIGHT * energy_log)
             epoch_spectral_objective.add_(
                 spectral_objective.detach().to(torch.float64)
             )
@@ -3034,6 +3037,14 @@ def main():
                 global_step += 1
 
         avg_loss = (epoch_loss / len(train_loader)).item()
+        points, violations, used, energy_sum = energy_stats.tolist()
+        if not points:
+            raise RuntimeError("No eligible wavelengths for paired leaf energy loss in entire epoch")
+        append_json_line(LOSS_DIR / "leaf_energy_training_metrics.jsonl", {
+            "epoch": epoch, "pairs_scheduled": len(energy_records), "pairs_with_penalty_support": int(used),
+            "eligible_points": int(points), "violating_points": int(violations),
+            "fraction_above_one": violations/points, "mean_squared_excess": energy_sum/points,
+            "weight": leaf_energy.WEIGHT})
         reconstruction_point_count = int(epoch_reconstruction_points.item())
         if reconstruction_point_count == 0:
             raise RuntimeError("Training epoch produced zero reconstruction points")

@@ -318,11 +318,11 @@ class AutoEncoder(nn.Module):
     def forward(self, spectra, propdata):
         # input shape: (batch, bandnum, bandwidth)
         # get mask
-        mask = (spectra == 0).any(dim=2)  # Shape: (batch, bandnum)
+        mask = (spectra < 0).any(dim=2)  # Shape: (batch, bandnum)
         mask = mask.unsqueeze(2)  # Shape: (batch, bandnum, 1)
 
         # spectra shape: (batch, bandnum, bandwidth)
-        spectra_input = self.projectin(spectra)  # Project spectra to hidden dimension (batch, bandnum, hidden_dim)
+        spectra_input = self.projectin(spectra.clamp_min(0))  # Do not project missing values as signal.
 
         # encode spectra
         specembedding = self.specencoder(spectra_input)
@@ -356,14 +356,10 @@ class AutoEncoder(nn.Module):
         return out_spectra, mask
 
     def pad(self, spectra, propdata, smoothing = True):
-        pad_spectra, mask_pad = self.forward(spectra, propdata)
+        pad_spectra, _ = self.forward(spectra, propdata)
         pad_spectra = pad_spectra.to(dtype=spectra.dtype)
         device_input = spectra.device
-        mask_pad = mask_pad.repeat(1,1,self.bandwidth)
-        mask_pad_left = torch.cat((mask_pad[:,1:,:],mask_pad[:,-1:,:]),dim=1)
-        mask_pad_right = torch.cat((mask_pad[:,:1,:],mask_pad[:,:-1,:]),dim=1)
-        mask_pad_broad = mask_pad_left | mask_pad_right
-        pad_spectra[spectra>0] = spectra[spectra>0]
+        pad_spectra[spectra >= 0] = spectra[spectra >= 0]
         if smoothing:
             windowsize = 15
             smoothrange = 7
@@ -375,6 +371,5 @@ class AutoEncoder(nn.Module):
             pad_spectra[:,:-1,-smoothrange:] = spectra_smoothed[:,:,:smoothrange]
             pad_spectra[:,1:,:smoothrange] = spectra_smoothed[:,:,-smoothrange:]
 
-        pad_spectra[~mask_pad_broad] = spectra[~mask_pad_broad]
-
-        return pad_spectra
+        # Boundary smoothing must never change a supplied value, including zero.
+        return torch.where(spectra >= 0, spectra, pad_spectra)

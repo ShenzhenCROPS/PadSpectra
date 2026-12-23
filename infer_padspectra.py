@@ -19,9 +19,17 @@ FIT_2500_WEIGHTS = np.array([-0.4, -0.1, 0.2, 0.5, 0.8], dtype=np.float32)
 
 def load_model(checkpoint_path, training_metrics, device):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    return model_from_checkpoint(checkpoint, training_metrics, device)
+
+
+def model_from_checkpoint(checkpoint, training_metrics, device):
     if "ema_model_state_dict" in checkpoint:
         if checkpoint.get("training_variant") not in training.TRAINING_VARIANTS:
             raise ValueError("Checkpoint is not from the published PadSpectra model")
+        if checkpoint.get("feed_forward_type") != "dense":
+            raise ValueError("Expected a dense checkpoint")
+        if checkpoint.get("missing_value", -1) != -1:
+            raise ValueError("Expected -1 as the missing value")
         state_dict = checkpoint["ema_model_state_dict"]
         context = checkpoint["context"]
     else:
@@ -46,6 +54,43 @@ def load_model(checkpoint_path, training_metrics, device):
     return model.to(device).eval(), context
 
 
+def encode_context(rows, context, mode):
+    """Use the fitted vocabulary and scaling without training-time dropout."""
+    encoded = training.encode_runtime_conditioning(rows, context)
+    if mode == "no-num":
+        encoded[:, 4:] = context["pad_index"]
+    elif mode != "full":
+        raise ValueError(f"Unknown conditioning mode {mode!r}")
+    return encoded
+
+
+@torch.inference_mode()
+def complete_batch(model, batch, encoded, device):
+    """Complete a float32 batch while preserving every measured wavelength."""
+    if not np.isfinite(batch).all() or ((batch < 0) & (batch != -1)).any():
+        raise ValueError(
+            "Use finite nonnegative measurements and -1 for missing values"
+        )
+    n = training.bandnum * training.bandwidth
+    if batch.ndim != 2 or batch.shape[1] not in (n, n + 1):
+        raise ValueError("Expected spectra shaped (rows, 2150) or (rows, 2151)")
+    inputs = torch.as_tensor(batch[:, :n], dtype=torch.float32, device=device)
+    inputs = inputs.reshape(-1, training.bandnum, training.bandwidth)
+    if not training.usable_spectrum_mask(inputs).all():
+        raise ValueError("Each row needs at least eight complete 50 nm bands")
+    conditioning = torch.as_tensor(encoded, dtype=torch.float32, device=device)
+    with torch.autocast(device.type, enabled=device.type == "cuda"):
+        prediction = model.pad(inputs, conditioning)
+    result = batch.astype(np.float32, copy=True)
+    result[:, :n] = prediction.float().cpu().numpy().reshape(-1, n)
+    if batch.shape[1] == n + 1:
+        fitted = np.maximum(result[:, n - 5 : n] @ FIT_2500_WEIGHTS, 0)
+        result[:, -1] = np.where(batch[:, -1] >= 0, batch[:, -1], fitted)
+    if not np.isfinite(result).all():
+        raise ValueError("Reconstruction produced non-finite values")
+    return result
+
+
 def reconstruct_file(args, model, context, device):
     with args.metadata.open(encoding="utf-8") as handle:
         metadata_rows = json.load(handle)
@@ -64,7 +109,9 @@ def reconstruct_file(args, model, context, device):
         if not np.array_equal(wavelengths, np.arange(350, 350 + spectra.shape[1])):
             raise ValueError("Expected a 1 nm wavelength grid from 350 to 2499 or 2500")
         if len(spectra) == 0 or len(spectra) != len(metadata_rows):
-            raise ValueError("Spectra and metadata must have the same nonzero row count")
+            raise ValueError(
+                "Spectra and metadata must have the same nonzero row count"
+            )
 
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=args.output.parent) as temporary_dir:
@@ -77,29 +124,12 @@ def reconstruct_file(args, model, context, device):
                 for start in range(0, len(spectra), args.batch_size):
                     stop = min(start + args.batch_size, len(spectra))
                     batch = spectra[start:stop].astype(np.float32, copy=False)
-                    if not np.isfinite(batch).all() or (batch < 0).any():
-                        raise ValueError(
-                            f"Rows {start}:{stop} must be finite and nonnegative"
-                        )
-                    modeled = batch[:, :modeled_count]
-                    shaped = modeled.reshape(-1, training.bandnum, training.bandwidth)
-                    inputs = torch.from_numpy(shaped).to(device)
-                    encoded = training.encode_runtime_conditioning(
-                        metadata_rows[start:stop], context
+                    encoded = encode_context(
+                        metadata_rows[start:stop], context, args.mode
                     )
-                    conditioning = torch.from_numpy(encoded).to(device)
-                    with torch.autocast(device.type, enabled=device.type == "cuda"):
-                        completed = model.pad(inputs, conditioning)
-                    completed = completed.float().cpu().numpy().reshape(modeled.shape)
-                    modeled[:] = np.where(modeled > 0, modeled, completed)
-                    if spectra.shape[1] == modeled_count + 1:
-                        fitted = np.maximum(modeled[:, -5:] @ FIT_2500_WEIGHTS, 0)
-                        batch[:, -1] = np.where(batch[:, -1] > 0, batch[:, -1], fitted)
-                    if not np.isfinite(batch).all():
-                        raise ValueError(
-                            f"Reconstruction produced non-finite values in rows {start}:{stop}"
-                        )
-                    reconstructed[start:stop] = batch
+                    reconstructed[start:stop] = complete_batch(
+                        model, batch, encoded, device
+                    )
 
             # Publish the finished file without overwriting an existing result.
             os.link(temporary_path, args.output)
@@ -112,8 +142,11 @@ def main():
         "--training-metrics", type=Path, help="Required for a standalone EMA snapshot"
     )
     parser.add_argument("--spectra", type=Path, required=True, help="Input HDF5")
-    parser.add_argument("--metadata", type=Path, required=True, help="Row-aligned metadata JSON")
+    parser.add_argument(
+        "--metadata", type=Path, required=True, help="Row-aligned metadata JSON"
+    )
     parser.add_argument("--output", type=Path, required=True, help="New HDF5 file")
+    parser.add_argument("--mode", choices=("full", "no-num"), default="full")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     args = parser.parse_args()

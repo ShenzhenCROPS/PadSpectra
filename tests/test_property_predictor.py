@@ -23,15 +23,24 @@ def test_property_targets_are_dataset_property_note_and_unit_specific(tmp_path):
             "pH : 8 | Water",
         ],
         ["Dataset : D2", "Clay content : 30 %", "pH : 7 | Water"],
+        [
+            "Dataset : D1",
+            "Clay content : 25 %",
+            "Extractable phosphorus content : 150 mg/kg | Mehlich3 solution",
+            "Extractable phosphorus content : 250 mg/kg | NH4C2O4 solution",
+            "pH : 7 | Water",
+            "pH : 6 | CaCl2 solution",
+        ],
+        ["Dataset : D2", "Clay content : 35 %", "pH : 8 | Water"],
         ["Dataset : D3", "Clay content : 40 %"],
     ]
     report = {
         "rows": len(rows),
-        "split": {"test_start_index": 3},
+        "split": {"test_start_index": 5},
         "target_counts": {
-            "Clay content": 4,
-            "Extractable phosphorus content": 3,
-            "pH": 4,
+            "Clay content": 6,
+            "Extractable phosphorus content": 5,
+            "pH": 7,
         },
         "target_units": {
             "Clay content": ["%"],
@@ -45,8 +54,8 @@ def test_property_targets_are_dataset_property_note_and_unit_specific(tmp_path):
     head_indices, targets, mask, metadata = training.load_property_targets(
         rows,
         report_path,
-        train_rows=3,
-        normalization_indices=np.asarray([0, 2]),
+        train_rows=5,
+        normalization_indices=np.asarray([0, 2, 3, 4]),
         minimum_samples=1,
     )
 
@@ -85,7 +94,7 @@ def test_property_targets_are_dataset_property_note_and_unit_specific(tmp_path):
         targets,
         mask,
         metadata,
-        np.asarray([0, 1, 2, 3]),
+        np.asarray([0, 1, 2, 5]),
     )
     assert dense_values.shape == dense_mask.shape == (4, len(heads))
     d1_water = next(
@@ -237,13 +246,13 @@ def test_default_predictor_heads_trust_preprocessed_variant_threshold(tmp_path):
 
     included = {head["name"] for head in metadata["target_heads"]}
     assert included == {
-        "D1 | Clay content",
-        "D1 | pH | Water",
-        "D1 | pH | CaCl2 solution",
-        "D2 | Clay content",
+        "D1 | Clay content [%]",
+        "D1 | pH [unitless] | Water",
+        "D1 | pH [unitless] | CaCl2 solution",
+        "D2 | Clay content [%]",
     }
     assert metadata["minimum_samples_per_head"] == 1
-    assert metadata["head_selection_policy"] == "at_least_one_training_label"
+    assert metadata["head_selection_policy"] == "nonconstant_training_labels"
 
 
 def test_property_manifest_is_verified_once_before_training(tmp_path):
@@ -338,18 +347,18 @@ def test_wet_soil_uses_only_gravimetric_water_for_training_constraint(tmp_path):
     )
 
     included = {head["name"] for head in metadata["target_heads"]}
-    assert "Wet | Water content" in included
-    assert "Wet | Clay content" not in included
-    assert "Wet | pH | Water" not in included
-    assert "Dry | Clay content" in included
-    assert "Dry | pH | Water" in included
+    assert "Wet | Water content [%]" in included
+    assert "Wet | Clay content [%]" not in included
+    assert "Wet | pH [unitless] | Water" not in included
+    assert "Dry | Clay content [%]" in included
+    assert "Dry | pH [unitless] | Water" in included
     wet_excluded = {
         head["name"]: head["reason"]
         for head in metadata["excluded_target_heads"]
         if head["dataset"] == "Wet"
     }
     assert wet_excluded == {
-        "Wet | Clay content": "wet_soil_non_moisture_property",
-        "Wet | pH | Water": "wet_soil_non_moisture_property",
+        "Wet | Clay content [%]": "wet_soil_non_moisture_property",
+        "Wet | pH [unitless] | Water": "wet_soil_non_moisture_property",
     }
     assert metadata["wet_soil_constraint"]["datasets"] == ["Wet"]

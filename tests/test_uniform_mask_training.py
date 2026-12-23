@@ -1,16 +1,7 @@
-import importlib.util
-from pathlib import Path
-
 import torch
 
-
-ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location(
-    "trainpadspecmodel_uniform_mask",
-    ROOT / "trainpadspecmodel_uniform_mask.py",
-)
-uniform_mask = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(uniform_mask)
+import trainpadspecmodel_uniform_mask as uniform_mask
+import trainpadspecmodel_new as training
 
 
 def test_uniform_mask_policy_does_not_depend_on_epoch():
@@ -57,14 +48,6 @@ def test_extra_block_can_be_one_50_nm_band():
     assert max(widths) == 12
 
 
-def test_launcher_replaces_only_the_augmentation_sampler():
-    assert (
-        uniform_mask.training.build_augmented_batch
-        is uniform_mask.build_uniform_mask_batch
-    )
-    assert (
-        uniform_mask.variant_defaults["flexible_pure_dense_ffn"][
-            "context_encoding"
-        ]
-        == "word_split_v2"
-    )
+def test_trainer_uses_publication_sampler():
+    assert training.build_augmented_batch is uniform_mask.build_uniform_mask_batch
+    assert training.CONTEXT_ENCODING == "word_split_v2"

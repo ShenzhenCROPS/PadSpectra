@@ -37,7 +37,7 @@ def test_spectral_loss_reports_reconstruction_separately_from_regularizers():
 def test_spectral_loss_rejects_masked_input_as_reconstruction_target():
     criterion = training.MAELoss(bandnum=2, bandwidth=3)
     masked_input = torch.ones((1, 2, 3), dtype=torch.float32)
-    masked_input[:, 0] = 0
+    masked_input[:, 0] = -1
     prediction = torch.full_like(masked_input, 0.5)
     missing_band_mask = torch.tensor([[[True], [False]]])
 

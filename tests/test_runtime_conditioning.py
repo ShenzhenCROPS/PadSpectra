@@ -10,8 +10,8 @@ def _decoded_numeric(encoded_value):
     return -float(encoded_value) - models.NUMERIC_TOKEN_OFFSET
 
 
-def test_only_publication_dense_model_is_exposed():
-    assert training.TRAINING_VARIANT_NAMES == ("flexible_pure_dense_ffn",)
+def test_only_publication_dense_models_are_exposed():
+    assert training.TRAINING_VARIANT_NAMES == ("flexible_pure_dense_ffn", "flexible_predictor_dense_ffn")
     config = training.TRAINING_VARIANTS["flexible_pure_dense_ffn"]
     assert config == {
         "conditioning_mode": "flexible_selected_properties",
@@ -19,13 +19,18 @@ def test_only_publication_dense_model_is_exposed():
         "spectrometer_dropout": True,
         "measurement_mode_dropout": True,
     }
+    assert training.TRAINING_VARIANTS["flexible_predictor_dense_ffn"] == dict(
+        config, property_constraint=True
+    )
     assert training.TRAINING_FEED_FORWARD_TYPE == models.FEED_FORWARD_DENSE
     assert training.TRAINING_SEED == 20260804
-    assert training.TRAINING_RUN_NAME == training.TRAINING_VARIANT
+    assert training.TRAINING_RUN_NAME == f"{training.TRAINING_VARIANT}_seed20260804"
     assert training.property_loss_weight == 0.0005
 
 
-def test_extended_learning_rate_schedule_is_continuous_and_decays():
+def test_extended_learning_rate_schedule_is_continuous_and_decays(monkeypatch):
+    monkeypatch.setattr(training, "num_epochs", 25000)
+    monkeypatch.setattr(training, "initial_schedule_end_epoch", 15000)
     steps_per_epoch = 48
     boundary_step = (
         training.initial_schedule_end_epoch + 1
@@ -49,10 +54,10 @@ def test_extended_learning_rate_schedule_is_continuous_and_decays():
     ) < 1e-12
 
 
-def test_hybrid_10k_learning_rate_schedule_boundaries(monkeypatch):
-    monkeypatch.setattr(training, "num_epochs", 10000)
-    monkeypatch.setattr(training, "lr_plateau_end_epoch", 2000)
-    monkeypatch.setattr(training, "initial_schedule_end_epoch", 9000)
+def test_hybrid_10k_learning_rate_schedule_boundaries():
+    assert training.num_epochs == 10000
+    assert training.lr_plateau_end_epoch == 2000
+    assert training.initial_schedule_end_epoch == 9000
     steps_per_epoch = 48
 
     plateau_end_step = (training.lr_plateau_end_epoch + 1) * steps_per_epoch
@@ -95,7 +100,7 @@ def test_ema_uses_requested_decay_and_five_step_update_frequency():
         epoch
         for epoch in range(training.num_epochs + 1)
         if training.should_save_ema_snapshot(epoch)
-    ] == list(range(1000, 25001, 1000))
+    ] == list(range(1000, 10001, 1000))
 
 
 def test_conditioning_schedule_requires_one_run_level_mode():
@@ -117,8 +122,8 @@ def test_eight_complete_bands_are_usable_but_seven_are_not():
         training.bandnum,
         training.bandwidth,
     )
-    spectra[0, : training.maximum_missing_bands] = 0
-    spectra[1, : training.maximum_missing_bands + 1] = 0
+    spectra[0, : training.maximum_missing_bands] = -1
+    spectra[1, : training.maximum_missing_bands + 1] = -1
 
     usable = training.usable_spectrum_mask(spectra)
 
@@ -200,7 +205,7 @@ def test_runtime_conditioning_parses_only_applicable_selected_properties():
             "Sample : Leaf",
             "Spectral type : Transmittance",
             "Spectrometer : ASD",
-            "Measurement mode : Leaf clip",
+            "Measurement geometry : Leaf clip",
             "Water content : 100 g/m2",
             "Leaf mass per area : 50 g/m2",
             "pH : 7 | Water",
@@ -210,7 +215,7 @@ def test_runtime_conditioning_parses_only_applicable_selected_properties():
             "Sample : Leaf",
             "Spectral type : Reflectance",
             "Spectrometer : FOSS",
-            "Measurement mode : Integrating sphere",
+            "Measurement geometry : Integrating sphere",
             "Water content : 300 g/m2",
             "Leaf mass per area : 150 g/m2",
         ],
@@ -256,7 +261,7 @@ def test_word_split_v2_uses_shared_words_and_standardized_property_values():
             "Sample : Soil",
             "Spectral type : Reflectance",
             "Spectrometer : Thermo Scientific",
-            "Measurement mode : Integrating sphere",
+            "Measurement geometry : Integrating sphere",
             "pH : 6 | Water",
             "pH : 4 | CaCl2 solution",
             "Water content : 10 %",
@@ -266,7 +271,7 @@ def test_word_split_v2_uses_shared_words_and_standardized_property_values():
             "Sample : Soil",
             "Spectral type : Reflectance",
             "Spectrometer : ASD",
-            "Measurement mode : Bare fiber",
+            "Measurement geometry : Bare fiber",
             "pH : 8 | Water",
             "pH : 6 | CaCl2 solution",
             "Water content : 20 %",
@@ -276,7 +281,7 @@ def test_word_split_v2_uses_shared_words_and_standardized_property_values():
             "Sample : Leaf",
             "Spectral type : Transmittance",
             "Spectrometer : Thermo Scientific",
-            "Measurement mode : Leaf clip",
+            "Measurement geometry : Leaf clip",
             "Water content : 100 g/m2",
             "Leaf mass per area : 50 g/m2",
         ],
@@ -285,7 +290,7 @@ def test_word_split_v2_uses_shared_words_and_standardized_property_values():
             "Sample : Leaf",
             "Spectral type : Reflectance",
             "Spectrometer : ASD",
-            "Measurement mode : Integrating sphere",
+            "Measurement geometry : Integrating sphere",
             "Water content : 300 g/m2",
             "Leaf mass per area : 150 g/m2",
         ],
@@ -315,7 +320,7 @@ def test_word_split_v2_uses_shared_words_and_standardized_property_values():
     assert decode(encoded[0, 2]) == ["spectrometer", "thermo", "scientific"]
     assert decode(encoded[0, 3]) == [
         "measurement",
-        "mode",
+        "geometry",
         "integrating",
         "sphere",
     ]
@@ -368,7 +373,7 @@ def test_conditioning_modes_and_rich_property_dropout():
             "Sample : Leaf",
             "Spectral type : Reflectance",
             "Spectrometer : ASD",
-            "Measurement mode : Leaf clip",
+            "Measurement geometry : Leaf clip",
             "Water content : 100 g/m2",
             "Leaf mass per area : 50 g/m2",
         ]
@@ -413,7 +418,7 @@ def test_validation_style_conditioning_uses_all_available_context():
             "Sample : Leaf",
             "Spectral type : Reflectance",
             "Spectrometer : ASD",
-            "Measurement mode : Leaf clip",
+            "Measurement geometry : Leaf clip",
             "Water content : 100 g/m2",
             "Leaf mass per area : 50 g/m2",
         ]
@@ -449,7 +454,7 @@ def test_validation_style_conditioning_uses_all_available_context():
     assert (fixed_context[:, :, 0] != metadata["pad_index"]).sum(1).tolist() == [
         4, 4, 4, 4,
     ]
-    assert training.best_validation_metric == "masked_reconstruction_mae_v2"
+    assert training.best_validation_metric == "withheld_wavelength_mae_v3"
     assert training.validation_conditioning_policy == "all_available_context"
 
 
@@ -491,7 +496,7 @@ def test_rich_measurement_mode_uses_50_percent_dropout():
             "Sample : Leaf",
             "Spectral type : Reflectance",
             "Spectrometer : ASD",
-            "Measurement mode : Leaf clip",
+            "Measurement geometry : Leaf clip",
         ]
     ] * 20_000
     encoded, metadata = training.build_runtime_conditioning(
@@ -521,7 +526,7 @@ def test_fixed_measurement_mode_uses_independent_50_percent_dropout():
             "Sample : Leaf",
             "Spectral type : Reflectance",
             "Spectrometer : ASD",
-            "Measurement mode : Leaf clip",
+            "Measurement geometry : Leaf clip",
             "Water content : 100 g/m2",
             "Leaf mass per area : 50 g/m2",
         ]

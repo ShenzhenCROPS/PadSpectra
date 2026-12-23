@@ -49,6 +49,12 @@ external directory:
 | `processing_manifest.json` | Frozen preprocessing profile and retained-property audit |
 | `SHA256SUMS` | Checksums for immutable dataset artifacts |
 
-Training verifies alignment, partition integrity, target definitions, and
-checksums before optimization. Do not add restricted source datasets to this
-repository.
+The publication split has 166,812 training, 18,535 validation and 18,654 test
+rows. The SHA-256 of `split_indices.json` is
+`d3ece6b2c311f2f7b6dca88eb3ce20f753b60aee4944d795d23fa7c2cddd85e4`.
+The SHA-256 of the original `SHA256SUMS` is
+`d20298168c48cfb84e351026b415af8afb1a9be06a1d7e56f635ded65047963c`.
+Run `sha256sum -c SHA256SUMS` in the compiled dataset directory to check
+the files. Training also checks the predefined split, property manifest
+and 6,264 training pairs. Use `-1` for missing wavelengths and preserve
+measured zeros. The Gemini workbooks alone cannot reproduce this split.

@@ -32,3 +32,8 @@ __pycache__/
 *.safetensors
 *.onnx
 slurm-*.out
+
+# Only the six reviewed publication exports are tracked.
+!/weights/SHA256SUMS
+!/weights/A_seed2026080[456].pth
+!/weights/A-PC_seed2026080[456].pth

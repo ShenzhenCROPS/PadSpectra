@@ -32,7 +32,7 @@ class TestDenseFeedForward(unittest.TestCase):
         torch.manual_seed(5)
         model = build_model()
         spectra = torch.rand(2, 3, 4)
-        spectra[:, 1] = 0
+        spectra[:, 1] = -1
         context = torch.tensor(
             [
                 [[1, 2], [3, 0]],
