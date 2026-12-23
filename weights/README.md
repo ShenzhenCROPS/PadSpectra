@@ -1,7 +1,7 @@
-# 50 nm flexible dense checkpoints
+# Final 50 nm model weights
 
-Each file contains the validation-best EMA reconstruction model for one run.
-The selection criterion was withheld-wavelength validation MAE. The A-PC
+Each file contains the exponential moving average (EMA) weights selected by
+lowest validation MAE on withheld wavelengths. The A-PC
 exports also contain the EMA linear heads, their enabled mask, target
 definitions, and training means and standard deviations.
 

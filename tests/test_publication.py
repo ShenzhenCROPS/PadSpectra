@@ -47,7 +47,21 @@ def test_publication_checkpoint(model_name, seed):
     assert ck["property_constraint_enabled"] == constrained
     assert ck["checkpoint_type"] == "best_validation"
     assert ck["validation_weights"] == "ema"
-    assert ck["inference_only"] and "optimizer_state_dict" not in ck
+    assert ck["inference_only"]
+    # A resumable training run or its logs must never replace a public export.
+    fields = {
+        "training_variant", "training_seed", "feed_forward_type", "conditioning_mode",
+        "checkpoint_type", "epoch", "validation_weights", "context", "ema_model_state_dict",
+        "inference_only", "bandwidth", "bandnum", "missing_value", "split",
+        "property_constraint_enabled",
+    }
+    if constrained:
+        fields.update({
+            "target_heads", "target_names", "ema_property_predictor_state_dict",
+            "target_mean", "target_std",
+        })
+    assert set(ck) == fields
+    assert set(ck["split"]) == {"split_index_sha256"}
     assert (ck["bandnum"], ck["bandwidth"], ck["missing_value"]) == (43, 50, -1)
     if constrained:
         n = len(ck["target_heads"])

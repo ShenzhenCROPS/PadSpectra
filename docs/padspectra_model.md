@@ -10,6 +10,26 @@ The [model](../padspecmodels_new.py), [trainer](../trainpadspecmodel_new.py),
 implement training. [Inference](../infer_padspectra.py) and the
 [reconstruction benchmark](../evaluate_reconstruction.py) load the same EMA weights.
 
+## Input files
+
+Run [inference](../README.md#reconstruct-spectra) with an HDF5 file containing
+a one-dimensional `wavelength` array and a two-dimensional `spectra` array.
+Use one row per spectrum and a 1 nm grid from 350 to 2499 or 2500 nm.
+Mark missing wavelengths with `-1`. Supply at least eight complete 50 nm
+bands aligned to the grid starting at 350 nm. Measured zeros are valid.
+
+The metadata JSON file contains one list per spectrum in the same order.
+For example, this single row describes a leaf reflectance measurement.
+
+```json
+[["Sample : Leaf", "Spectral type : Reflectance", "Spectrometer : ASD", "Measurement geometry : Hemispherical", "Leaf mass per area : 120 g/m2"]]
+```
+
+Use `--mode no-num` for categorical inputs or `--mode full` to include available
+numerical properties. Both modes use the same weights. Choose a new output
+path. The output HDF5 preserves the wavelength grid and measured values in
+float32.
+
 ## Input and output contract
 
 | Item | Shape | Meaning |
@@ -130,6 +150,35 @@ second assessment prunes heads. Each candidate needs at least 20 distinct
 training specimens and mean R² of at least 0.5 across the five masks. Scans
 are aggregated by specimen and the corresponding property is withheld from
 context during scoring.
+
+## Training and evaluation
+
+Set `PADSPECTRA_DATA_DIR` to the [compiled dataset](../Data/README.md#compiled-training-dataset-layout).
+Run the following commands from the repository root.
+
+```bash
+export PADSPECTRA_DATA_DIR=/path/to/compiled-data
+bash scripts/train_publication_model.sh A 20260804
+bash scripts/train_publication_model.sh A-PC 20260804
+```
+
+Repeat with `20260805` and `20260806` for the other seeds. Local runs are saved
+under `runs/<training_variant>_seed<seed>/`. Use `PADSPECTRA_RUNS_DIR` to change
+the root or `PADSPECTRA_RUN_NAME` to name a separate run.
+
+To evaluate one model on one window, or all six models across both input
+modes and all 20 windows, use the corresponding command below.
+
+```bash
+python evaluate_reconstruction.py --data "$PADSPECTRA_DATA_DIR" \
+  --checkpoint weights/A-PC_seed20260805.pth --mode no-num --window 350-750
+python evaluate_reconstruction.py --data "$PADSPECTRA_DATA_DIR" \
+  --checkpoint weights/*.pth > scores.jsonl
+```
+
+The evaluator checks the split against each model and writes one JSON record
+per model, seed, input mode and window. Average each metric over the three
+seeds for a given model, mode and window to compare with the paper.
 
 ## Training configuration
 

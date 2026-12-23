@@ -7,6 +7,8 @@ __pycache__/
 .idea/
 .vscode/
 .DS_Store
+.venv/
+.env
 
 # Local datasets and generated artifacts
 /Data/*
@@ -18,22 +20,35 @@ __pycache__/
 !/Data/Gemini/README.md
 !/Data/Gemini/gemini_leaf_reflectance.xlsx
 !/Data/Gemini/gemini_leaf_transmittance.xlsx
-/runs/
 /weights/*
 !/weights/README.md
 /outputs/
-/logs/
 /tmp/
 *.h5
+# Local training outputs, including runs outside the default directory
+runs/
+logs/
+loss/
+checkpoints/
+wandb/
+*.log
+*.jsonl
+events.out.tfevents.*
+training_metrics_*.json
+loss4AE*.json
+property_gate_before_epoch_*.json
+leaf_energy_training_pairs.json
+predefined_split_indices.json
 *.pt
 *.pth
-*.pth.tmp
+*.pth.*
 *.ckpt
+*.ckpt.*
 *.safetensors
 *.onnx
 slurm-*.out
 
-# Only the six reviewed publication exports are tracked.
+# Allow only the six final inference exports.
 !/weights/SHA256SUMS
 !/weights/A_seed2026080[456].pth
 !/weights/A-PC_seed2026080[456].pth
